@@ -4,21 +4,39 @@
  * router built from this factory -> "4 different routes for all".
  */
 
-function getTodayDateStr() {
-  // YYYY-MM-DD in server local time
+// All "today" / "current time" checks are pinned to India Standard Time
+// (Asia/Kolkata) regardless of what timezone the server OS itself is set to.
+// This matters because most cloud hosts default to UTC, which would make
+// an "11:00" entry unlock 5.5 hours late if left unhandled.
+const BOARD_TIMEZONE = "Asia/Kolkata";
+
+function getISTParts() {
   const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
-  const d = String(now.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: BOARD_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const parts = Object.fromEntries(
+    formatter.formatToParts(now).map((p) => [p.type, p.value]),
+  );
+  return parts; // { year, month, day, hour, minute, ... }
+}
+
+function getTodayDateStr() {
+  const { year, month, day } = getISTParts();
+  return `${year}-${month}-${day}`;
 }
 
 function getCurrentTimeStr() {
-  // HH:MM in server local time
-  const now = new Date();
-  const h = String(now.getHours()).padStart(2, "0");
-  const min = String(now.getMinutes()).padStart(2, "0");
-  return `${h}:${min}`;
+  const { hour, minute } = getISTParts();
+  // Intl can return "24" for midnight hour in some environments; normalize it.
+  const h = hour === "24" ? "00" : hour;
+  return `${h}:${minute}`;
 }
 
 function buildCardController(Model) {
@@ -28,16 +46,21 @@ function buildCardController(Model) {
       const { time, number, date } = req.body;
 
       if (!time || number === undefined || number === null) {
-        return res.status(400).json({ message: "'time' and 'number' are required." });
+        return res
+          .status(400)
+          .json({ message: "'time' and 'number' are required." });
       }
       if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(time)) {
-        return res.status(400).json({ message: "'time' must be in HH:MM 24-hour format." });
+        return res
+          .status(400)
+          .json({ message: "'time' must be in HH:MM 24-hour format." });
       }
       if (isNaN(Number(number))) {
         return res.status(400).json({ message: "'number' must be numeric." });
       }
 
-      const entryDate = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : getTodayDateStr();
+      const entryDate =
+        date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : getTodayDateStr();
 
       const entry = await Model.create({
         time,
@@ -59,9 +82,10 @@ function buildCardController(Model) {
   async function getEntries(req, res) {
     try {
       const today = getTodayDateStr();
-      const requestedDate = req.query.date && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
-        ? req.query.date
-        : today;
+      const requestedDate =
+        req.query.date && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+          ? req.query.date
+          : today;
 
       let query = { date: requestedDate };
 
@@ -73,7 +97,11 @@ function buildCardController(Model) {
       }
 
       const entries = await Model.find(query).sort({ time: 1 });
-      res.json({ date: requestedDate, isToday: requestedDate === today, entries });
+      res.json({
+        date: requestedDate,
+        isToday: requestedDate === today,
+        entries,
+      });
     } catch (err) {
       res.status(500).json({ message: "Server error", error: err.message });
     }
@@ -83,11 +111,14 @@ function buildCardController(Model) {
   // entries whose scheduled time hasn't arrived yet (so admin can verify what they fed)
   async function getEntriesAdmin(req, res) {
     try {
-      const requestedDate = req.query.date && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
-        ? req.query.date
-        : getTodayDateStr();
+      const requestedDate =
+        req.query.date && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+          ? req.query.date
+          : getTodayDateStr();
 
-      const entries = await Model.find({ date: requestedDate }).sort({ time: 1 });
+      const entries = await Model.find({ date: requestedDate }).sort({
+        time: 1,
+      });
       res.json({ date: requestedDate, entries });
     } catch (err) {
       res.status(500).json({ message: "Server error", error: err.message });
@@ -114,7 +145,9 @@ function buildCardController(Model) {
       const update = {};
       if (time !== undefined) {
         if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(time)) {
-          return res.status(400).json({ message: "'time' must be in HH:MM 24-hour format." });
+          return res
+            .status(400)
+            .json({ message: "'time' must be in HH:MM 24-hour format." });
         }
         update.time = time;
       }
@@ -126,7 +159,9 @@ function buildCardController(Model) {
       }
       if (date !== undefined) {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-          return res.status(400).json({ message: "'date' must be in YYYY-MM-DD format." });
+          return res
+            .status(400)
+            .json({ message: "'date' must be in YYYY-MM-DD format." });
         }
         update.date = date;
       }
@@ -166,7 +201,69 @@ function buildCardController(Model) {
     }
   }
 
-  return { addEntry, getEntries, getEntriesAdmin, getDates, updateEntry, deleteEntry };
+  // POST /bulk (admin only) - feed many entries at once for one date.
+  // body: { date: "YYYY-MM-DD", entries: [{ time, number }, ...] }
+  async function bulkAdd(req, res) {
+    try {
+      const { date, entries } = req.body;
+
+      if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        return res
+          .status(400)
+          .json({ message: "'date' (YYYY-MM-DD) is required." });
+      }
+      if (!Array.isArray(entries) || entries.length === 0) {
+        return res
+          .status(400)
+          .json({ message: "'entries' must be a non-empty array." });
+      }
+      if (entries.length > 1000) {
+        return res
+          .status(400)
+          .json({ message: "Max 1000 entries per bulk request." });
+      }
+
+      const timeRe = /^([01]\d|2[0-3]):([0-5]\d)$/;
+      const goodDocs = [];
+      const rejected = [];
+
+      entries.forEach((e, idx) => {
+        const time = (e.time || "").trim();
+        const number = e.number;
+        if (!timeRe.test(time)) {
+          rejected.push({ index: idx, reason: "bad time format", raw: e });
+          return;
+        }
+        if (number === undefined || number === null || isNaN(Number(number))) {
+          rejected.push({ index: idx, reason: "bad/missing number", raw: e });
+          return;
+        }
+        goodDocs.push({ time, number: Number(number), date });
+      });
+
+      const inserted =
+        goodDocs.length > 0 ? await Model.insertMany(goodDocs) : [];
+
+      res.status(201).json({
+        insertedCount: inserted.length,
+        rejectedCount: rejected.length,
+        rejected,
+        entries: inserted,
+      });
+    } catch (err) {
+      res.status(500).json({ message: "Server error", error: err.message });
+    }
+  }
+
+  return {
+    addEntry,
+    bulkAdd,
+    getEntries,
+    getEntriesAdmin,
+    getDates,
+    updateEntry,
+    deleteEntry,
+  };
 }
 
 module.exports = buildCardController;
