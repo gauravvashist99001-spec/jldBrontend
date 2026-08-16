@@ -96,7 +96,7 @@ function buildCardController(Model) {
         return res.json({ date: requestedDate, isToday: false, entries: [] });
       }
 
-      const entries = await Model.find(query).sort({ time: 1 });
+      const entries = await Model.find(query).sort({ time: -1 });
       res.json({
         date: requestedDate,
         isToday: requestedDate === today,
